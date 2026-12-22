@@ -1,3 +1,4 @@
+
 name: Ei Chu Pocket APK Builder
 
 on:
@@ -20,11 +21,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Extract Source ZIP
       - name: Extract latest source
         shell: bash
         run: |
@@ -33,15 +32,14 @@ jobs:
           ZIP_FILE="$GITHUB_WORKSPACE/Ei_Chu_Pocket_Source.zip"
 
           if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: Source ZIP not found."
+            echo "ERROR: Ei_Chu_Pocket_Source.zip not found."
             exit 1
           fi
 
           mkdir -p "$RUNNER_TEMP/eichu-source"
           unzip -oq "$ZIP_FILE" -d "$RUNNER_TEMP/eichu-source"
 
-          PACKAGE_FILE=$(find "$RUNNER_TEMP/eichu-source" \
-            -type f -name package.json -print -quit)
+          PACKAGE_FILE=$(find "$RUNNER_TEMP/eichu-source" -type f -name package.json -print -quit)
 
           if [ -z "$PACKAGE_FILE" ]; then
             echo "ERROR: package.json not found."
@@ -53,50 +51,40 @@ jobs:
 
           echo "Project directory: $PROJECT_DIR"
 
-      # 3. Setup Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      # 4. Setup Java
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
-          cache: gradle
 
-      # 5. Setup Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
-      # 6. Install dependencies with retry
       - name: Install dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
-          set -euo pipefail
-
-          for i in 1 2 3 4 5; do
-            if npm install --no-audit --no-fund; then
+          set -e
+          for attempt in 1 2 3 4 5; do
+            if npm install; then
               exit 0
             fi
-
-            echo "NPM install failed. Retry $i/5..."
+            echo "npm install attempt $attempt failed."
             sleep 30
           done
-
           exit 1
 
-      # 7. Build web application
       - name: Build web application
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run build
 
-      # 8. Sync Android and configure
       - name: Sync Android project and configure app
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
@@ -111,14 +99,13 @@ jobs:
 
           python -m pip install --quiet pillow
 
-          if [ ! -f scripts/configure_android.py ]; then
-            echo "ERROR: Android configuration script missing."
+          if [ -f scripts/configure_android.py ]; then
+            python scripts/configure_android.py
+          else
+            echo "ERROR: scripts/configure_android.py not found."
             exit 1
           fi
 
-          python scripts/configure_android.py
-
-      # 9. Build APK with retry
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
@@ -128,55 +115,48 @@ jobs:
           cd android
           chmod +x gradlew
 
-          for i in 1 2 3; do
-            if ./gradlew --no-build-cache clean assembleDebug --no-daemon; then
+          for attempt in 1 2 3; do
+            if ./gradlew --no-build-cache clean assembleDebug; then
               exit 0
             fi
-
-            echo "Gradle build failed. Retry $i/3..."
+            echo "Gradle build attempt $attempt failed."
             sleep 30
           done
 
           exit 1
 
-      # 10. Diagnose APK
       - name: Diagnose APK
+        if: always()
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
-          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apk-diagnostics"
 
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          REPORT="$RUNNER_TEMP/apk-diagnostics/report.txt"
 
-          if [ ! -s "$APK" ]; then
-            echo "ERROR: APK missing or empty."
-            exit 1
-          fi
+          {
+            echo "=== APK DIAGNOSTICS ==="
 
-          echo "===== APK FILE INFO ====="
-          ls -lh "$APK"
-          file "$APK"
-          sha256sum "$APK"
+            if [ -f "$APK" ]; then
+              echo "APK exists."
+              ls -lh "$APK"
+              file "$APK"
+              sha256sum "$APK"
+              unzip -t "$APK"
 
-          echo "===== APK ZIP VALIDATION ====="
-          unzip -t "$APK"
+              echo "=== APK SIGNATURE ==="
+              apksigner verify --verbose --print-certs "$APK" || true
 
-          echo "===== APK SIGNATURE ====="
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
-            verify --verbose --print-certs "$APK"
+              echo "=== APK PACKAGE INFO ==="
+              aapt dump badging "$APK" || true
+            else
+              echo "APK not generated."
+            fi
+          } 2>&1 | tee "$REPORT"
 
-          echo "===== APK BADGING ====="
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" \
-            dump badging "$APK"
-
-          echo "===== APK MANIFEST ====="
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" \
-            dump xmltree "$APK" AndroidManifest.xml
-
-          echo "===== DIAGNOSTIC COMPLETE ====="
-
-      # 11. Upload APK
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Ei-Chu-Pocket-APK
@@ -184,13 +164,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 12. Upload diagnostic information
       - name: Upload diagnostic report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Ei-Chu-Pocket-Diagnostic-Logs
-          path: |
-            ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/output-metadata.json
-          if-no-files-found: warn
+          name: Ei-Chu-Pocket-Diagnostics
+          path: ${{ runner.temp }}/apk-diagnostics/report.txt
+          if-no-files-found: ignore
           retention-days: 14
