@@ -7,49 +7,50 @@ on:
     branches:
       - main
       - master
-    paths:
-      - 'Ei_Chu_Pocket_Source.zip'
-      - '.github/workflows/build-eichu-pocket.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Ei Chu Pocket APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Extract latest source
+      - name: Find ZIP Source Automatically
         shell: bash
         run: |
-          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/eichu-source"
 
-          ZIP_FILE="$GITHUB_WORKSPACE/Ei_Chu_Pocket_Source.zip"
+          SOURCE_ZIP=""
 
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: Ei_Chu_Pocket_Source.zip not found."
+          while IFS= read -r -d '' file; do
+            if unzip -Z1 "$file" | grep -Eq '(^|/)package\.json$'; then
+              SOURCE_ZIP="$file"
+              break
+            fi
+          done < <(find . -maxdepth 1 -type f -iname '*.zip' -print0)
+
+          if [ -z "$SOURCE_ZIP" ]; then
+            echo "ERROR: No ZIP containing package.json found."
             exit 1
           fi
 
-          mkdir -p "$RUNNER_TEMP/eichu-source"
-          unzip -oq "$ZIP_FILE" -d "$RUNNER_TEMP/eichu-source"
+          echo "Selected source: $SOURCE_ZIP"
+          unzip -q "$SOURCE_ZIP" -d "$RUNNER_TEMP/eichu-source"
 
-          PACKAGE_FILE=$(find "$RUNNER_TEMP/eichu-source" -type f -name package.json -print -quit)
+          PACKAGE_FILE=$(find "$RUNNER_TEMP/eichu-source" \
+            -type f -name package.json \
+            -not -path '*/node_modules/*' | head -n 1)
 
           if [ -z "$PACKAGE_FILE" ]; then
             echo "ERROR: package.json not found."
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$PACKAGE_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          echo "Project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$(dirname "$PACKAGE_FILE")" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -64,111 +65,53 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
-      - name: Install dependencies
+      - name: Install Dependencies
         working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
         run: |
-          set -e
-          for attempt in 1 2 3 4 5; do
-            if npm install; then
-              exit 0
-            fi
-            echo "npm install attempt $attempt failed."
-            sleep 30
-          done
-          exit 1
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
 
-      - name: Build web application
+      - name: Build Web App
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run build
 
-      - name: Sync Android project and configure app
+      - name: Configure Capacitor Android
         working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
         run: |
-          set -euo pipefail
-
           if [ ! -d android ]; then
             npx cap add android
           fi
 
           npx cap sync android
 
-          python -m pip install --quiet pillow
-
+      - name: Configure Android Project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
           if [ -f scripts/configure_android.py ]; then
+            pip install pillow
             python scripts/configure_android.py
-          else
-            echo "ERROR: scripts/configure_android.py not found."
-            exit 1
           fi
 
       - name: Build APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
-          set -euo pipefail
-
-          cd android
           chmod +x gradlew
+          ./gradlew clean assembleDebug
 
-          for attempt in 1 2 3; do
-            if ./gradlew --no-build-cache clean assembleDebug; then
-              exit 0
-            fi
-            echo "Gradle build attempt $attempt failed."
-            sleep 30
-          done
-
-          exit 1
-
-      - name: Diagnose APK
+      - name: Check APK
         if: always()
         working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/apk-diagnostics"
-
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          REPORT="$RUNNER_TEMP/apk-diagnostics/report.txt"
-
-          {
-            echo "=== APK DIAGNOSTICS ==="
-
-            if [ -f "$APK" ]; then
-              echo "APK exists."
-              ls -lh "$APK"
-              file "$APK"
-              sha256sum "$APK"
-              unzip -t "$APK"
-
-              echo "=== APK SIGNATURE ==="
-              apksigner verify --verbose --print-certs "$APK" || true
-
-              echo "=== APK PACKAGE INFO ==="
-              aapt dump badging "$APK" || true
-            else
-              echo "APK not generated."
-            fi
-          } 2>&1 | tee "$REPORT"
+          find android -type f -name '*.apk' -print || true
 
       - name: Upload APK
-        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Ei-Chu-Pocket-APK
-          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload diagnostic report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Ei-Chu-Pocket-Diagnostics
-          path: ${{ runner.temp }}/apk-diagnostics/report.txt
-          if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 7
