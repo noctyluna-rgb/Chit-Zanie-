@@ -19,26 +19,30 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Find ZIP Source Automatically
+      - name: Find and Extract ZIP Automatically
         shell: bash
         run: |
+          set -e
+
           mkdir -p "$RUNNER_TEMP/eichu-source"
 
           SOURCE_ZIP=""
 
           while IFS= read -r -d '' file; do
-            if unzip -Z1 "$file" | grep -Eq '(^|/)package\.json$'; then
+            if unzip -Z1 "$file" 2>/dev/null | grep -Eq '(^|/)package.json$'; then
               SOURCE_ZIP="$file"
               break
             fi
           done < <(find . -maxdepth 1 -type f -iname '*.zip' -print0)
 
           if [ -z "$SOURCE_ZIP" ]; then
-            echo "ERROR: No ZIP containing package.json found."
+            echo "ERROR: No valid source ZIP found."
+            echo "Upload a ZIP containing package.json to repository root."
             exit 1
           fi
 
-          echo "Selected source: $SOURCE_ZIP"
+          echo "Using ZIP: $SOURCE_ZIP"
+
           unzip -q "$SOURCE_ZIP" -d "$RUNNER_TEMP/eichu-source"
 
           PACKAGE_FILE=$(find "$RUNNER_TEMP/eichu-source" \
@@ -46,27 +50,37 @@ jobs:
             -not -path '*/node_modules/*' | head -n 1)
 
           if [ -z "$PACKAGE_FILE" ]; then
-            echo "ERROR: package.json not found."
+            echo "ERROR: package.json missing."
             exit 1
           fi
 
-          echo "PROJECT_DIR=$(dirname "$PACKAGE_FILE")" >> "$GITHUB_ENV"
+          PROJECT_DIR="$(dirname "$PACKAGE_FILE")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project directory: $PROJECT_DIR"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Setup Java
+      - name: Setup Java JDK
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
-      - name: Install Dependencies
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Node Dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ -f package-lock.json ]; then
@@ -75,11 +89,11 @@ jobs:
             npm install
           fi
 
-      - name: Build Web App
+      - name: Build Web Application
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run build
 
-      - name: Configure Capacitor Android
+      - name: Prepare Capacitor Android
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ ! -d android ]; then
@@ -88,7 +102,7 @@ jobs:
 
           npx cap sync android
 
-      - name: Configure Android Project
+      - name: Configure Android
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ -f scripts/configure_android.py ]; then
@@ -96,22 +110,39 @@ jobs:
             python scripts/configure_android.py
           fi
 
-      - name: Build APK
+      - name: Build Debug APK
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           chmod +x gradlew
-          ./gradlew clean assembleDebug
+          ./gradlew clean assembleDebug --stacktrace
 
-      - name: Check APK
+      - name: Verify APK
         if: always()
-        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
-          find android -type f -name '*.apk' -print || true
+          echo "Searching for generated APK..."
 
-      - name: Upload APK
+          if [ -n "${PROJECT_DIR:-}" ] && [ -d "$PROJECT_DIR/android" ]; then
+            find "$PROJECT_DIR/android" \
+              -type f -name '*.apk' -print
+          else
+            echo "Android project directory not available."
+          fi
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Ei-Chu-Pocket-APK
           path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Build Diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ei-Chu-Build-Logs
+          path: |
+            ${{ env.PROJECT_DIR }}/android/**/*.log
+          if-no-files-found: ignore
           retention-days: 7
